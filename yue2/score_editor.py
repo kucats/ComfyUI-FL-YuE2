@@ -29,7 +29,7 @@ F2A2c4A2G2F4|D2F2A4G2F2D4|E2^G2B4A2G2E4|A8z8|
 '''
 
 
-def inspect_score(text):
+def inspect_score(text, *, music_groups=None):
     if not isinstance(text, str) or len(text) > 200_000:
         raise AbcError("Supply ABC text of at most 200,000 characters.")
     text = text.replace("\r\n", "\n").strip() + "\n"
@@ -49,10 +49,13 @@ def inspect_score(text):
             current = {"name": "section", "vocal": [], "instrumental": []}
             sections.append(current)
         voice = "vocal" if score.music_lines[index] == "Vocal" else "instrumental"
+        start = len(current[voice])
         for bar in line[:-1].split("|"):
             bar = bar.strip()
             rest = re.fullmatch(r"Z([2-4])?", bar)
             current[voice].extend(["Z"] * int(rest.group(1) or 1) if rest else [bar])
+        if music_groups is not None:
+            music_groups.append((index, score.music_lines[index], len(current[voice]) - start))
     sections = [section for section in sections if section["vocal"]]
     bars = len(score.voices["Vocal"].bars)
     seconds = float(score.voices["Vocal"].time * 60 / score.bpm)
@@ -83,6 +86,15 @@ def build_score(data):
         return value
 
     bpm = integer(data["bpm"], "Tempo", 1, 1000)
+    groups = []
+    source = inspect_score(data["abc"], music_groups=groups) if data.get("abc") else None
+    if source and not source["grid_available"]:
+        # The fixed-size roll cannot represent key or meter changes.
+        if any(data[k] != source[k] for k in ("roll", "key", "meter")):
+            raise AbcError("Edit scores with key or meter changes in the ABC tab.")
+        lines = source["abc"].splitlines()
+        lines[4] = f"Q:1/4={bpm}"
+        return inspect_score("\n".join(lines))
     key = data["key"]
     if key not in KEYS:
         raise AbcError("Choose a supported major or minor key.")
@@ -130,6 +142,16 @@ def build_score(data):
         chords[start] = chord["symbol"]
         grid = math.gcd(grid, start)
     denominator = max(16, 1024 // (grid & -grid))
+    # The model consumes the literal ABC. Re-serializing an unchanged voice
+    # can expand compressed rests, rewrite accidentals and change the prompt.
+    reuse = (source and source["key"] == key and source["meter"] == meter
+             and source["roll"]["sections"] == sections)
+    if reuse:
+        original_unit = int(source["unit"].split("/")[1])
+        if grid % (1024 // original_unit) == 0:
+            denominator = original_unit
+        else:
+            reuse = False
     unit = 1024 // denominator
 
     def pitch_text(pitch):
@@ -159,6 +181,30 @@ def build_score(data):
                     tied = note is not None and (remaining > 0 or b < note["start"] + note["duration"])
                     parts.append((pitch_text(note["pitch"]) if note else "z") + str(length) + ("-" if tied else ""))
         return "".join(parts)
+
+    if reuse:
+        # Reuse complete music lines. A changed sustain invalidates every
+        # group it touched on either side of the edit, including tied tails.
+        lines = source["abc"].splitlines()
+        lines[4] = f"Q:1/4={bpm}"
+        dirty = {"Vocal": set(), "Ins": set()}
+
+        def spans(items):
+            return {(n["start"], n["duration"], n["pitch"]) for n in items}
+
+        for name, notes in tracks.items():
+            for start, duration, _ in spans(notes) ^ spans(source["roll"]["tracks"][name]):
+                dirty[name].update(range(start // bar_ticks, (start + duration - 1) // bar_ticks + 1))
+        old_chords = {(c["start"], c["symbol"]) for c in source["roll"]["chords"]}
+        dirty["Vocal"].update(t // bar_ticks for t, _ in old_chords ^ set(chords.items()))
+        offsets = {"Vocal": 0, "Ins": 0}
+        for index, name, count in groups:
+            start = offsets[name]
+            group = range(start, start + count)
+            if not dirty[name].isdisjoint(group):
+                lines[index] = "|".join(music_bar(name, i) for i in group) + "|"
+            offsets[name] += count
+        return inspect_score("\n".join(lines))
 
     lines = ["X:1", "T:", f"M:{meter}", f"L:1/{denominator}", f"Q:1/4={bpm}",
              'V: Vocal clef=treble name="Vocal Melody" snm="Vocal"',
