@@ -133,3 +133,87 @@ def test_piano_roll_key_change_does_not_transpose_notes():
     data = inspect_score(DEFAULT_SCORE)
     data["key"] = "F#"
     assert build_score(data)["roll"]["tracks"] == data["roll"]["tracks"]
+
+
+# All attacks fit a coarser grid, but the source uses compact native spelling.
+NATIVE = """X:1
+T:
+M:4/4
+L:1/32
+Q:1/4=100
+V: Vocal clef=treble name="Vocal Melody" snm="Vocal"
+V: Ins clef=treble name="Ins Melody" snm="Inst."
+K:D
+% verse
+V: Vocal
+"D"d16-d16|Z2|
+V: Ins
+Z2|A8F8E8D8|
+V: Vocal
+"A"z32|
+V: Ins
+Z|
+"""
+
+
+def test_noop_and_tempo_edits_preserve_native_abc():
+    data = inspect_score(NATIVE)
+    assert build_score(data)["abc"] == NATIVE
+    data["bpm"] = 95
+    assert build_score(data)["abc"] == NATIVE.replace("Q:1/4=100", "Q:1/4=95")
+
+
+def test_pitch_edit_preserves_unrelated_lines_and_unit():
+    data = inspect_score(NATIVE)
+    data["roll"]["tracks"]["Ins"][0]["pitch"] += 1
+    result = build_score(data)
+    assert result["roll"] == data["roll"]
+    assert result["unit"] == "1/32"
+    assert [i for i, (a, b) in enumerate(zip(NATIVE.splitlines(), result["abc"].splitlines())) if a != b] == [12]
+    assert len(result["abc"].splitlines()) == len(NATIVE.splitlines())
+
+
+def test_chord_edit_preserves_instrumental_line():
+    data = inspect_score(NATIVE)
+    data["roll"]["chords"][0]["symbol"] = "Bm"
+    result = build_score(data)
+    assert result["roll"] == data["roll"]
+    assert "Z2|A8F8E8D8|" in result["abc"]
+
+
+def test_finer_edit_can_still_change_unit():
+    data = inspect_score(NATIVE)
+    data["roll"]["tracks"]["Ins"][0]["start"] += 16
+    data["roll"]["tracks"]["Ins"][0]["duration"] -= 16
+    result = build_score(data)
+    assert result["unit"] == "1/64"
+    assert result["roll"] == data["roll"]
+
+
+def test_edit_across_a_line_boundary_rebuilds_both_halves_of_tie():
+    data = inspect_score(NATIVE)
+    data["roll"]["tracks"]["Vocal"][0]["duration"] = 3328
+    tied = build_score(data)
+    assert tied["roll"] == data["roll"]
+    tied["roll"]["tracks"]["Vocal"][0]["duration"] = 1024
+    assert build_score(tied)["roll"] == tied["roll"]
+
+
+def test_changed_structure_and_missing_source_use_normal_builder():
+    data = inspect_score(NATIVE)
+    data["roll"]["sections"][0]["name"] = "bridge"
+    assert build_score(data)["roll"]["sections"][0]["name"] == "bridge"
+    del data["abc"]
+    assert build_score(data)["roll"] == data["roll"]
+
+
+def test_mixed_meter_preserves_raw_abc_and_rejects_grid_changes():
+    text = NATIVE.replace('"A"z32|', 'M:3/4\n"A"z24|').replace('V: Ins\nZ|', 'V: Ins\nM:3/4\nZ|')
+    data = inspect_score(text)
+    assert not data["grid_available"]
+    assert build_score(data)["abc"] == text
+    data["bpm"] += 1
+    assert build_score(data)["abc"] == text.replace("Q:1/4=100", "Q:1/4=101")
+    data["roll"]["tracks"]["Ins"][0]["pitch"] += 1
+    with pytest.raises(AbcError, match="ABC tab"):
+        build_score(data)
